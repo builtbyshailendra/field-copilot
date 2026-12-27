@@ -225,7 +225,7 @@ FastAPI service (`core/src/fieldcopilot/api/`), tested against real PostgreSQL l
 - **Tenancy you can't forget:** every table has a tenant column and a row-level security policy keyed on `app.tenant`, set per transaction. The API connects as a non-superuser role with `FORCE ROW LEVEL SECURITY`, so a query with no `WHERE` clause still sees only its tenant's rows, and inserting a row for the other tenant fails. A test proves both.
 - **Sign-in:** short-lived JWTs with user, tenant and roles; scrypt-hashed demo users (an identity provider in a real deployment); an httpOnly cookie for the web app, with a CSRF header required on writes.
 - **`POST /v1/ask` streams Server-Sent Events:** the route, each agent step as it happens, the answer, done. An `Idempotency-Key` replays the stored run instead of running (and paying) twice. A per-user token bucket rate-limits questions.
-- **Approvals in PostgreSQL:** pending, approved, executed or failed, with the approver and reason. The role, tenant and content-hash checks from Step 7 apply. The approval is saved as approved before the action runs.
+- **Approvals in PostgreSQL:** pending, approved, executed or failed, with the approver and reason. The role, tenant and content-hash checks from Step 7 apply. The approval is saved as approved before the action runs, in one atomic step that only one caller can win.
 - **Audit log:** append-only (a trigger rejects UPDATE and DELETE) and redacted.
 - **Job queue in PostgreSQL** (`FOR UPDATE SKIP LOCKED`), with a worker that sets the tenant on its connections too and retries failures up to three times. The first job type rebuilds a tenant's search index.
 - `/healthz` doesn't touch the database, so a database outage doesn't restart every copy; `/readyz` does.
@@ -316,6 +316,21 @@ Until now the workflows had never run. Most jobs passed first time: platform tes
   3. API and worker pods restarted 2–3 times on their first start. Replicas raced on `CREATE TABLE IF NOT EXISTS` ("duplicate key value violates unique constraint pg_type_typname_nsp_index"), and the worker connected before the app role existed. `migrate()` now takes a PostgreSQL advisory lock, and the worker waits for the database instead of crashing. A new test starts 6 migrations at once on a fresh database, 4 times over: without the lock 19 of 24 failed, with it none do.
 - **First numbers from CI** (fake model, 1 s per model call, 241 requests each way): answer-model calls **197 with the cache off vs 30 with it on**, median **2.04 s → 1.04 s**, 0 near-misses served from the cache, 0 failed requests. p95 rose (2.4 s → 11.1 s), most likely because the random question mix sent more investigations to the cache-on run (160 vs 100 investigation model calls), and investigations are never cached. On kind, the healthy build's self-check scored 0.83, the same as locally.
 - **Green on every workflow from `0b5b9a5`.** The canary drill on kind did what it was built for: the broken build's golden-set self-check scored **0.48**, the analysis failed and the rollout went `Degraded` while the stable build kept serving at **0.83**; then a good change passed its analysis and was promoted. Still not run: the release workflow (image scan, SBOM, cosign signing, provenance), which only runs when a version tag is pushed.
+
+### After publishing: one approval could run its action more than once (27 Dec)
+A read through the approval code found a race. `approve()` read the approval, checked that it was pending, then saved it as approved. Two people clicking at the same moment both read "pending", so both ran the action. The existing test approved twice **in a row**, which was always refused.
+
+New tests on PostgreSQL make every replica read the approval before any of them may go on. On the old code:
+
+| At the same moment | Old code | Now |
+|---|---|---|
+| 6 people approve | the rollback ran 6 times | runs once; 5 get "already decided" (409 from the API) |
+| one approves, one rejects | both were told it worked | one wins, and the record matches what happened |
+| an expiry check reads just before an approval | the finished approval was overwritten as "expired" | stays "executed" |
+
+The fix is one `UPDATE … WHERE status = 'pending' RETURNING *`. PostgreSQL makes the second caller wait for the row, and by then it no longer matches.
+
+Still open: if the process dies after the approval is saved and before the action finishes, the approval stays "approved" with no outcome. It won't run twice, but a person has to check whether it ran.
 
 ## Licence
 
