@@ -3,12 +3,17 @@
 An approval is tied to a hash of the exact tool and arguments, expires, and can only be
 decided by a user holding the tenant's approver role. Approving runs the paired "acts"
 tool once; the outcome and every decision go to the audit log.
+
+A pending approval is decided exactly once, however many people or replicas try at the
+same moment: `store.decide` moves it out of "pending" in one atomic step, and only the
+caller that made the move goes on to act.
 """
 from __future__ import annotations
 
 import hashlib
 import itertools
 import json
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Literal
@@ -60,6 +65,7 @@ class MemoryApprovalStore:
     def __init__(self) -> None:
         self._items: dict[str, Approval] = {}
         self._ids = itertools.count(1)
+        self._deciding = threading.Lock()
 
     def next_id(self) -> str:
         return f"APR-{next(self._ids):04d}"
@@ -69,6 +75,16 @@ class MemoryApprovalStore:
 
     def load(self, approval_id: str) -> Approval | None:
         return self._items.get(approval_id)
+
+    def decide(self, approval_id: str, status: Status, by: str | None = None, at: datetime | None = None,
+               reason: str | None = None) -> Approval | None:
+        """Move a pending approval to `status`. None if it was already decided."""
+        with self._deciding:
+            approval = self._items[approval_id]
+            if approval.status != "pending":
+                return None
+            approval.status, approval.decided_by, approval.decided_at, approval.reason = status, by, at, reason
+            return approval
 
     def list(self, tenant: str) -> list[Approval]:
         return [a for a in self._items.values() if a.tenant == tenant]
@@ -101,9 +117,11 @@ class ApprovalService:
         if approval is None or approval.tenant != tenant:  # never reveal another tenant's approvals
             raise ApprovalError(f"no approval {approval_id}")
         if approval.status == "pending" and self.now() >= approval.expires_at:
-            approval.status = "expired"
-            self.store.save(approval)
+            expired = self.store.decide(approval.id, "expired")
+            if expired is None:  # decided by someone else since we read it: show what they decided
+                return self.store.load(approval_id)
             self.audit("approval.expired", {"id": approval.id, "tenant": tenant})
+            return expired
         return approval
 
     def pending(self, tenant: str) -> list[Approval]:
@@ -122,11 +140,17 @@ class ApprovalService:
         if seen_hash != approval.hash:
             raise ApprovalError("the request changed after it was shown; review it again")
 
+    def _decide(self, approval_id: str, status: Status, user: User, reason: str) -> Approval:
+        """Record the decision, or fail if another person or replica got there first."""
+        decided = self.store.decide(approval_id, status, user.name, self.now(), reason)
+        if decided is None:
+            raise ApprovalError(f"{approval_id} was already decided")
+        return decided
+
     def reject(self, approval_id: str, user: User, seen_hash: str, reason: str) -> Approval:
         approval = self.get(approval_id, user.tenant)
         self._check(approval, user, seen_hash)
-        approval.status, approval.decided_by, approval.decided_at, approval.reason = "rejected", user.name, self.now(), reason
-        self.store.save(approval)
+        approval = self._decide(approval_id, "rejected", user, reason)
         self.audit("approval.rejected", {"id": approval.id, "by": user.name, "reason": reason})
         return approval
 
@@ -136,8 +160,7 @@ class ApprovalService:
         tool = self.registry.get(approval.tool)
         if tool.side_effect != "acts":
             raise ApprovalError(f"{tool.name} is not an executable action")
-        approval.status, approval.decided_by, approval.decided_at, approval.reason = "approved", user.name, self.now(), reason
-        self.store.save(approval)  # recorded as approved before anything runs
+        approval = self._decide(approval_id, "approved", user, reason)  # recorded before anything runs; one caller gets past here
         self.audit("approval.approved", {"id": approval.id, "by": user.name, "reason": reason})
         result, _ = run_tool(tool, ToolContext(approval.tenant, approval.run_id, user.name), approval.args)
         approval.status = "failed" if result.is_error else "executed"
