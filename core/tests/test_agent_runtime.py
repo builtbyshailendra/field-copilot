@@ -110,6 +110,51 @@ def test_only_an_approver_of_the_same_tenant_can_approve_the_exact_request():
         approvals.approve(approval.id, lead, approval.hash)
 
 
+def test_the_proposal_and_its_audit_event_keep_the_original_arguments():
+    events = []
+    approvals = ApprovalService(registry(), {"corvane-freight": "oncall-lead"},
+                                audit=lambda event, data: events.append((event, data)))
+    args = {"service": "shipment-api", "to_revision": 213}
+    proposed = approvals.request("corvane-freight", "run-1", "do_rollback", args, "roll back to 213")
+    args["to_revision"] = 214  # The caller reuses its input for the next proposal.
+    assert proposed.args["to_revision"] == 213
+    proposed.args["to_revision"] = 215
+    assert events[0][1]["args"]["to_revision"] == 213
+
+    lead = User("ravi", proposed.tenant, frozenset({"oncall-lead"}))
+    done, _ = approvals.approve(proposed.id, lead, proposed.hash)
+    assert executed == [{"service": "shipment-api", "to_revision": 213}]
+    done.status = "pending"
+    assert approvals.get(proposed.id, proposed.tenant).status == "executed"
+
+
+def test_readers_get_independent_snapshots_of_nested_approval_data():
+    class Targets(BaseModel):
+        services: list[str]
+
+    rolled_back = []
+    tools = ToolRegistry([Tool("roll_back", "Roll back services", Targets,
+                               lambda ctx, args: rolled_back.extend(args.services), side_effect="acts")])
+    approvals = ApprovalService(tools, {"fleet": "lead"})
+    original = approvals.request("fleet", "run-1", "roll_back", {"services": ["api"]}, "roll back api")
+    approvals.pending("fleet")[0].args["services"].append("worker")
+    approvals.get(original.id, "fleet").args["services"].clear()
+
+    approvals.approve(original.id, User("ravi", "fleet", frozenset({"lead"})), original.hash)
+    assert rolled_back == ["api"]
+
+
+def test_a_returned_rejection_cannot_reopen_the_stored_request():
+    approvals = ApprovalService(registry(), {"fleet": "lead"})
+    original = approvals.request("fleet", "run-1", "do_rollback", {"service": "api", "to_revision": 2}, "rollback")
+    reviewer = User("ravi", "fleet", frozenset({"lead"}))
+    rejected = approvals.reject(original.id, reviewer, original.hash, "wrong target")
+    rejected.status = "pending"
+    with pytest.raises(ApprovalError, match="rejected"):
+        approvals.approve(original.id, reviewer, original.hash)
+    assert executed == []
+
+
 def test_approvals_expire():
     clock = [datetime(2026, 11, 17, 12, 0, tzinfo=timezone.utc)]
     reg = registry()

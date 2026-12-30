@@ -14,6 +14,7 @@ import hashlib
 import itertools
 import json
 import threading
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Literal
@@ -60,34 +61,41 @@ AuditSink = Callable[[str, dict[str, Any]], None]
 
 
 class MemoryApprovalStore:
-    """In-process store (tests, single-process demos). The API uses the PostgreSQL store."""
+    """In-process store for tests and demos.
+
+    Like the API's PostgreSQL store, keep the stored record separate from the
+    snapshots returned to callers. Tool arguments can include nested lists and dicts.
+    """
 
     def __init__(self) -> None:
         self._items: dict[str, Approval] = {}
         self._ids = itertools.count(1)
-        self._deciding = threading.Lock()
+        self._lock = threading.Lock()
 
     def next_id(self) -> str:
         return f"APR-{next(self._ids):04d}"
 
     def save(self, approval: Approval) -> None:
-        self._items[approval.id] = approval
+        with self._lock:
+            self._items[approval.id] = deepcopy(approval)
 
     def load(self, approval_id: str) -> Approval | None:
-        return self._items.get(approval_id)
+        with self._lock:
+            return deepcopy(self._items.get(approval_id))
 
     def decide(self, approval_id: str, status: Status, by: str | None = None, at: datetime | None = None,
                reason: str | None = None) -> Approval | None:
         """Move a pending approval to `status`. None if it was already decided."""
-        with self._deciding:
+        with self._lock:
             approval = self._items[approval_id]
             if approval.status != "pending":
                 return None
             approval.status, approval.decided_by, approval.decided_at, approval.reason = status, by, at, reason
-            return approval
+            return deepcopy(approval)
 
     def list(self, tenant: str) -> list[Approval]:
-        return [a for a in self._items.values() if a.tenant == tenant]
+        with self._lock:
+            return [deepcopy(a) for a in self._items.values() if a.tenant == tenant]
 
 
 class ApprovalService:
@@ -104,12 +112,14 @@ class ApprovalService:
     def request(self, tenant: str, run_id: str, tool: str, args: dict[str, Any], summary: str) -> Approval:
         self.registry.get(tool)  # must exist
         now = self.now()
+        args = deepcopy(args)
         approval = Approval(
             id=self.store.next_id(), tenant=tenant, run_id=run_id, tool=tool, args=args, summary=summary,
             hash=content_hash(tool, args), created_at=now, expires_at=now + timedelta(minutes=self.ttl.get(tenant, 15)),
         )
         self.store.save(approval)
-        self.audit("approval.requested", {"id": approval.id, "tenant": tenant, "tool": tool, "args": args, "run": run_id})
+        self.audit("approval.requested", {"id": approval.id, "tenant": tenant, "tool": tool,
+                                          "args": deepcopy(args), "run": run_id})
         return approval
 
     def get(self, approval_id: str, tenant: str) -> Approval:
