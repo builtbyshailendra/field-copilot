@@ -332,6 +332,14 @@ The fix is one `UPDATE … WHERE status = 'pending' RETURNING *`. PostgreSQL mak
 
 Still open: if the process dies after the approval is saved and before the action finishes, the approval stays "approved" with no outcome. It won't run twice, but a person has to check whether it ran.
 
+### Open: an advisory in Pillow that has no fix yet (31 Dec)
+The Python audit has been red since 27 Dec, and it stays red until there is a fix. Pillow 13.0.0, the newest release, has [CVE-2026-137940](https://osv.dev/vulnerability/GHSA-rr9w-vmjp-9cg9): dividing by -1 in its `ImageMath` module can crash the process on a crafted image. Older releases have other advisories, so going back doesn't help.
+
+- **Why it's installed:** `fastembed`, the local embedding model, requires Pillow. The only file here that imports it is `scripts/make_faxes.py`, which draws the sample faxes.
+- **What can reach it:** I found nothing that can. No package in the image uses `ImageMath` besides Pillow itself. The API starts without loading Pillow. With `fastembed` it loads, but not that module, and the app never opens an image from a user with it.
+- **What fixes it:** the next Pillow release with the fix. `fastembed` allows every version below 14 and this project sets no upper limit, so a fresh build picks it up.
+- **What was wrong here:** Trivy ran in the same job, after pip-audit, so one open finding kept it from running at all. Each scanner has its own job now.
+
 ## Licence
 
 MIT
