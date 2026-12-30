@@ -73,6 +73,7 @@ Answers to the questions a customer's security and privacy team asks before a pi
 |---|---|
 | Testing | Unit and integration tests against real PostgreSQL, browser tests (Playwright), evaluation gates, red-team suite, Terraform tests, Kyverno policy tests, all in CI. |
 | Dependencies | pip-audit and Trivy on every push and weekly; Dependabot for Python, npm, Docker and GitHub Actions. Actions are pinned to version tags; pinning to commit SHAs is planned before a customer pilot. |
+| Open findings (31 Dec 2026) | One: Pillow 13.0.0, CVE-2026-137940, no fixed release yet. It comes with `fastembed`, and nothing in the product uses the affected module. Details in the [README](../../README.md#open-an-advisory-in-pillow-that-has-no-fix-yet-31-dec). |
 | Images | Scanned before push (fixable HIGH/CRITICAL blocks the release), SPDX SBOM, keyless cosign signature and signed SBOM attestation, build provenance. The cluster admits only images signed by the release workflow, pinned to digest. |
 | Runtime hardening | Non-root, read-only root filesystem, no privilege escalation, all capabilities dropped, seccomp, enforced by Kyverno. |
 
