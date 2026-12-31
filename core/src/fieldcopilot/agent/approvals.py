@@ -14,6 +14,7 @@ import hashlib
 import itertools
 import json
 import threading
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Literal
@@ -60,34 +61,41 @@ AuditSink = Callable[[str, dict[str, Any]], None]
 
 
 class MemoryApprovalStore:
-    """In-process store (tests, single-process demos). The API uses the PostgreSQL store."""
+    """In-process store for tests and demos.
+
+    Like the API's PostgreSQL store, keep the stored record separate from the
+    snapshots returned to callers. Tool arguments can include nested lists and dicts.
+    """
 
     def __init__(self) -> None:
         self._items: dict[str, Approval] = {}
         self._ids = itertools.count(1)
-        self._deciding = threading.Lock()
+        self._lock = threading.Lock()
 
     def next_id(self) -> str:
         return f"APR-{next(self._ids):04d}"
 
     def save(self, approval: Approval) -> None:
-        self._items[approval.id] = approval
+        with self._lock:
+            self._items[approval.id] = deepcopy(approval)
 
     def load(self, approval_id: str) -> Approval | None:
-        return self._items.get(approval_id)
+        with self._lock:
+            return deepcopy(self._items.get(approval_id))
 
     def decide(self, approval_id: str, status: Status, by: str | None = None, at: datetime | None = None,
                reason: str | None = None) -> Approval | None:
         """Move a pending approval to `status`. None if it was already decided."""
-        with self._deciding:
+        with self._lock:
             approval = self._items[approval_id]
             if approval.status != "pending":
                 return None
             approval.status, approval.decided_by, approval.decided_at, approval.reason = status, by, at, reason
-            return approval
+            return deepcopy(approval)
 
     def list(self, tenant: str) -> list[Approval]:
-        return [a for a in self._items.values() if a.tenant == tenant]
+        with self._lock:
+            return [deepcopy(a) for a in self._items.values() if a.tenant == tenant]
 
 
 class ApprovalService:
@@ -104,12 +112,14 @@ class ApprovalService:
     def request(self, tenant: str, run_id: str, tool: str, args: dict[str, Any], summary: str) -> Approval:
         self.registry.get(tool)  # must exist
         now = self.now()
+        args = deepcopy(args)
         approval = Approval(
             id=self.store.next_id(), tenant=tenant, run_id=run_id, tool=tool, args=args, summary=summary,
             hash=content_hash(tool, args), created_at=now, expires_at=now + timedelta(minutes=self.ttl.get(tenant, 15)),
         )
         self.store.save(approval)
-        self.audit("approval.requested", {"id": approval.id, "tenant": tenant, "tool": tool, "args": args, "run": run_id})
+        self.audit("approval.requested", {"id": approval.id, "tenant": tenant, "tool": tool,
+                                          "args": deepcopy(args), "run": run_id})
         return approval
 
     def get(self, approval_id: str, tenant: str) -> Approval:
@@ -117,12 +127,15 @@ class ApprovalService:
         if approval is None or approval.tenant != tenant:  # never reveal another tenant's approvals
             raise ApprovalError(f"no approval {approval_id}")
         if approval.status == "pending" and self.now() >= approval.expires_at:
-            expired = self.store.decide(approval.id, "expired")
-            if expired is None:  # decided by someone else since we read it: show what they decided
-                return self.store.load(approval_id)
-            self.audit("approval.expired", {"id": approval.id, "tenant": tenant})
-            return expired
+            return self._expire(approval)
         return approval
+
+    def _expire(self, approval: Approval) -> Approval:
+        expired = self.store.decide(approval.id, "expired")
+        if expired is None:  # decided by someone else since we read it: show what they decided
+            return self.store.load(approval.id)
+        self.audit("approval.expired", {"id": approval.id, "tenant": approval.tenant})
+        return expired
 
     def pending(self, tenant: str) -> list[Approval]:
         return [a for a in self.store.list(tenant) if self.get(a.id, tenant).status == "pending"]
@@ -140,17 +153,22 @@ class ApprovalService:
         if seen_hash != approval.hash:
             raise ApprovalError("the request changed after it was shown; review it again")
 
-    def _decide(self, approval_id: str, status: Status, user: User, reason: str) -> Approval:
+    def _decide(self, approval: Approval, status: Status, user: User, reason: str) -> Approval:
         """Record the decision, or fail if another person or replica got there first."""
-        decided = self.store.decide(approval_id, status, user.name, self.now(), reason)
+        # The request may have expired since get(). Check the timestamp we record.
+        at = self.now()
+        if at >= approval.expires_at:
+            current = self._expire(approval)
+            raise ApprovalError(f"{approval.id} is {current.status}")
+        decided = self.store.decide(approval.id, status, user.name, at, reason)
         if decided is None:
-            raise ApprovalError(f"{approval_id} was already decided")
+            raise ApprovalError(f"{approval.id} was already decided")
         return decided
 
     def reject(self, approval_id: str, user: User, seen_hash: str, reason: str) -> Approval:
         approval = self.get(approval_id, user.tenant)
         self._check(approval, user, seen_hash)
-        approval = self._decide(approval_id, "rejected", user, reason)
+        approval = self._decide(approval, "rejected", user, reason)
         self.audit("approval.rejected", {"id": approval.id, "by": user.name, "reason": reason})
         return approval
 
@@ -160,9 +178,11 @@ class ApprovalService:
         tool = self.registry.get(approval.tool)
         if tool.side_effect != "acts":
             raise ApprovalError(f"{tool.name} is not an executable action")
-        approval = self._decide(approval_id, "approved", user, reason)  # recorded before anything runs; one caller gets past here
+        approval = self._decide(approval, "approved", user, reason)  # recorded before anything runs; one caller gets past here
         self.audit("approval.approved", {"id": approval.id, "by": user.name, "reason": reason})
-        result, _ = run_tool(tool, ToolContext(approval.tenant, approval.run_id, user.name), approval.args)
+        # Validation and handlers can mutate nested values. Save the approved
+        # input with the outcome, never the handler's working copy.
+        result, _ = run_tool(tool, ToolContext(approval.tenant, approval.run_id, user.name), deepcopy(approval.args))
         approval.status = "failed" if result.is_error else "executed"
         approval.outcome = result.as_text()[:2000]
         self.store.save(approval)
