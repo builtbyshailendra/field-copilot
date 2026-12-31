@@ -172,7 +172,9 @@ class ApprovalService:
             raise ApprovalError(f"{tool.name} is not an executable action")
         approval = self._decide(approval_id, "approved", user, reason)  # recorded before anything runs; one caller gets past here
         self.audit("approval.approved", {"id": approval.id, "by": user.name, "reason": reason})
-        result, _ = run_tool(tool, ToolContext(approval.tenant, approval.run_id, user.name), approval.args)
+        # Validation and handlers can mutate nested values. Save the approved
+        # input with the outcome, never the handler's working copy.
+        result, _ = run_tool(tool, ToolContext(approval.tenant, approval.run_id, user.name), deepcopy(approval.args))
         approval.status = "failed" if result.is_error else "executed"
         approval.outcome = result.as_text()[:2000]
         self.store.save(approval)

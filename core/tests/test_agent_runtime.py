@@ -144,6 +144,26 @@ def test_readers_get_independent_snapshots_of_nested_approval_data():
     assert rolled_back == ["api"]
 
 
+def test_tool_cannot_rewrite_the_approved_arguments_when_saving_its_outcome():
+    class Batch(BaseModel):
+        items: dict[str, object]
+
+    def consume(ctx, args):
+        # A handler works through a mutable job list while executing it.
+        return args.items["jobs"].pop()
+
+    tools = ToolRegistry([Tool("drain", "Run a queued job", Batch, consume, side_effect="acts")])
+    approvals = ApprovalService(tools, {"fleet": "lead"})
+    body = {"items": {"jobs": ["restart-api"]}}
+    proposal = approvals.request("fleet", "run-1", "drain", body, "restart api")
+    reviewer = User("ravi", "fleet", frozenset({"lead"}))
+    done, result = approvals.approve(proposal.id, reviewer, proposal.hash)
+    assert done.status == "executed" and not result.is_error
+    saved = approvals.get(proposal.id, "fleet")
+    assert saved.args == body
+    assert content_hash(saved.tool, saved.args) == proposal.hash
+
+
 def test_a_returned_rejection_cannot_reopen_the_stored_request():
     approvals = ApprovalService(registry(), {"fleet": "lead"})
     original = approvals.request("fleet", "run-1", "do_rollback", {"service": "api", "to_revision": 2}, "rollback")
