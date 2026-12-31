@@ -34,7 +34,7 @@ All 24 steps of the plan are built and tested on synthetic data with a scripted 
 
 ## Run it locally
 
-Python 3.12, Node 22 and PostgreSQL 16. No model key needed: the fake model is the default.
+Python 3.12, Node 24 LTS and PostgreSQL 16. The fake model runs without a key.
 
 ```bash
 pip install -e "core[dev,rag,agents,api]"
