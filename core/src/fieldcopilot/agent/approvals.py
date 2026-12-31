@@ -84,11 +84,11 @@ class MemoryApprovalStore:
             return deepcopy(self._items.get(approval_id))
 
     def decide(self, approval_id: str, status: Status, by: str | None = None, at: datetime | None = None,
-               reason: str | None = None) -> Approval | None:
-        """Move a pending approval to `status`. None if it was already decided."""
+               reason: str | None = None, args: dict[str, Any] | None = None) -> Approval | None:
+        """Move a pending approval to `status`. None if it was already decided, or no longer asks for `args`."""
         with self._lock:
             approval = self._items[approval_id]
-            if approval.status != "pending":
+            if approval.status != "pending" or args not in (None, approval.args):
                 return None
             approval.status, approval.decided_by, approval.decided_at, approval.reason = status, by, at, reason
             return deepcopy(approval)
@@ -161,9 +161,9 @@ class ApprovalService:
         if at >= approval.expires_at:
             current = self._expire(approval)
             raise ApprovalError(f"{approval.id} is {current.status}")
-        decided = self.store.decide(approval.id, status, user.name, at, reason)
+        decided = self.store.decide(approval.id, status, user.name, at, reason, approval.args)
         if decided is None:
-            raise ApprovalError(f"{approval.id} was already decided")
+            raise ApprovalError(f"{approval.id} was already decided, or it changed after it was shown; look at it again")
         return decided
 
     def reject(self, approval_id: str, user: User, seen_hash: str, reason: str) -> Approval:
