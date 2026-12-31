@@ -10,21 +10,33 @@ on:
 permissions:
   contents: read
 
+# One job per scanner: a finding in one must not keep the others from running.
 jobs:
-  dependencies:
-    name: dependency vulnerabilities and secrets
+  python:
+    name: Python dependencies (pip-audit)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with: {python-version: "3.12"}
-      - name: Python dependencies (pip-audit against the resolved install)
+      - name: pip-audit against the resolved install
         run: |
           python -m venv /tmp/audit
+          /tmp/audit/bin/python -m pip install -q --upgrade pip   # the venv's bundled pip is itself flagged
           /tmp/audit/bin/pip install -q -e "core[rag,agents,api]" pip-audit
           /tmp/audit/bin/pip-audit --skip-editable --progress-spinner off
+      - name: Verify the serving environment stays text-only
+        run: |
+          /tmp/audit/bin/python -m pip check
+          /tmp/audit/bin/python -c "from importlib.util import find_spec; assert find_spec('PIL') is None, 'Pillow returned to the runtime dependencies'"
+
+  trivy:
+    name: web dependencies, secrets and misconfigurations (Trivy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
       - name: Web dependencies, secrets and IaC/Dockerfile misconfigurations (Trivy)
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0, pinned to a commit
         with:
           scan-type: fs
           scan-ref: .

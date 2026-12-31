@@ -2,6 +2,10 @@
 
     python scripts/make_faxes.py
 
+Developer fixture generator only. The sample PNGs are checked in. Regenerate
+them only in a separate environment with a reviewed Pillow release. The API
+and worker never need this script or the image library.
+
 Writes packs/tallowmere-health/faxes/<id>.png and <id>.txt (the source text, used as
 ground truth by the evaluation and by the fake model). All content is invented.
 """
