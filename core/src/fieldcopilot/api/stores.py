@@ -8,7 +8,7 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
-from fieldcopilot.agent.approvals import Approval
+from fieldcopilot.agent.approvals import Approval, Status
 from fieldcopilot.api.db import Database
 from fieldcopilot.guard.pii import redact, redact_obj
 
@@ -42,6 +42,19 @@ class PgApprovalStore:
     def load(self, approval_id: str) -> Approval | None:
         with self.db.tenant(self.tenant) as conn:
             row = conn.execute("SELECT * FROM approvals WHERE id = %s", (approval_id,)).fetchone()
+        return self._row(row) if row else None
+
+    def decide(self, approval_id: str, status: Status, by: str | None = None, at: datetime | None = None,
+               reason: str | None = None) -> Approval | None:
+        """Move a pending approval to `status`. None if it was already decided.
+
+        One UPDATE does the check and the change. A second caller waits for the row, then finds
+        it no longer pending and matches nothing, so this holds across threads and replicas."""
+        with self.db.tenant(self.tenant) as conn:
+            row = conn.execute(
+                """UPDATE approvals SET status = %s, decided_by = %s, decided_at = %s, reason = %s
+                   WHERE id = %s AND status = 'pending' RETURNING *""",
+                (status, by, at, reason, approval_id)).fetchone()
         return self._row(row) if row else None
 
     def list(self, tenant: str) -> list[Approval]:

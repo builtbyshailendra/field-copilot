@@ -25,6 +25,7 @@ ENV PATH=/venv/bin:$PATH \
     PYTHONUNBUFFERED=1 \
     FIELD_LLM_MODE=fake \
     FIELD_EMBEDDER=hashing \
+    FIELD_MODEL_CACHE=/tmp/field-models \
     HOME=/tmp
 USER 10001
 EXPOSE 8020
