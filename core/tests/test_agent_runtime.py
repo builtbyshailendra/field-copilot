@@ -186,6 +186,42 @@ def test_approvals_expire():
         service.approve(approval.id, User("ravi", "corvane-freight", frozenset({"oncall-lead"})), approval.hash)
 
 
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+def test_expiry_between_read_and_decision_blocks_both_actions(decision):
+    start = datetime(2026, 11, 17, 12, tzinfo=timezone.utc)
+    deadline = start + timedelta(minutes=15)
+    ticks = iter([start, deadline - timedelta(microseconds=1), deadline])
+    events = []
+    service = ApprovalService(registry(), {"fleet": "lead"}, now=lambda: next(ticks, deadline),
+                              audit=lambda event, data: events.append(event))
+    proposal = service.request("fleet", "run-1", "do_rollback", {"service": "api", "to_revision": 2}, "rollback")
+    reviewer = User("ravi", "fleet", frozenset({"lead"}))
+    with pytest.raises(ApprovalError, match="expired"):
+        getattr(service, decision)(proposal.id, reviewer, proposal.hash, "reviewed")
+    saved = service.get(proposal.id, "fleet")
+    assert saved.status == "expired" and saved.decided_by is None
+    assert events == ["approval.requested", "approval.expired"]
+    assert executed == []
+
+
+def test_failure_after_claim_does_not_allow_a_second_execution_attempt():
+    def fail_after_claim(event, data):
+        if event == "approval.approved":
+            raise RuntimeError("audit unavailable")
+
+    service = ApprovalService(registry(), {"fleet": "lead"}, audit=fail_after_claim)
+    proposal = service.request("fleet", "run-1", "do_rollback", {"service": "api", "to_revision": 2}, "rollback")
+    reviewer = User("ravi", "fleet", frozenset({"lead"}))
+    with pytest.raises(RuntimeError, match="audit unavailable"):
+        service.approve(proposal.id, reviewer, proposal.hash)
+    saved = service.get(proposal.id, "fleet")
+    assert saved.status == "approved" and saved.outcome is None
+    assert saved.decided_by == reviewer.name
+    with pytest.raises(ApprovalError, match="is approved"):
+        service.approve(proposal.id, reviewer, proposal.hash)
+    assert executed == []
+
+
 def test_step_limit_stops_a_looping_agent():
     fake = FakeProvider().on("agent", Scripted(tool_calls=[("get_pods", {"service": "x"})]))
     agent, _ = make_agent(fake, limits=Limits(max_steps=3))

@@ -127,12 +127,15 @@ class ApprovalService:
         if approval is None or approval.tenant != tenant:  # never reveal another tenant's approvals
             raise ApprovalError(f"no approval {approval_id}")
         if approval.status == "pending" and self.now() >= approval.expires_at:
-            expired = self.store.decide(approval.id, "expired")
-            if expired is None:  # decided by someone else since we read it: show what they decided
-                return self.store.load(approval_id)
-            self.audit("approval.expired", {"id": approval.id, "tenant": tenant})
-            return expired
+            return self._expire(approval)
         return approval
+
+    def _expire(self, approval: Approval) -> Approval:
+        expired = self.store.decide(approval.id, "expired")
+        if expired is None:  # decided by someone else since we read it: show what they decided
+            return self.store.load(approval.id)
+        self.audit("approval.expired", {"id": approval.id, "tenant": approval.tenant})
+        return expired
 
     def pending(self, tenant: str) -> list[Approval]:
         return [a for a in self.store.list(tenant) if self.get(a.id, tenant).status == "pending"]
@@ -150,17 +153,22 @@ class ApprovalService:
         if seen_hash != approval.hash:
             raise ApprovalError("the request changed after it was shown; review it again")
 
-    def _decide(self, approval_id: str, status: Status, user: User, reason: str) -> Approval:
+    def _decide(self, approval: Approval, status: Status, user: User, reason: str) -> Approval:
         """Record the decision, or fail if another person or replica got there first."""
-        decided = self.store.decide(approval_id, status, user.name, self.now(), reason)
+        # The request may have expired since get(). Check the timestamp we record.
+        at = self.now()
+        if at >= approval.expires_at:
+            current = self._expire(approval)
+            raise ApprovalError(f"{approval.id} is {current.status}")
+        decided = self.store.decide(approval.id, status, user.name, at, reason)
         if decided is None:
-            raise ApprovalError(f"{approval_id} was already decided")
+            raise ApprovalError(f"{approval.id} was already decided")
         return decided
 
     def reject(self, approval_id: str, user: User, seen_hash: str, reason: str) -> Approval:
         approval = self.get(approval_id, user.tenant)
         self._check(approval, user, seen_hash)
-        approval = self._decide(approval_id, "rejected", user, reason)
+        approval = self._decide(approval, "rejected", user, reason)
         self.audit("approval.rejected", {"id": approval.id, "by": user.name, "reason": reason})
         return approval
 
@@ -170,7 +178,7 @@ class ApprovalService:
         tool = self.registry.get(approval.tool)
         if tool.side_effect != "acts":
             raise ApprovalError(f"{tool.name} is not an executable action")
-        approval = self._decide(approval_id, "approved", user, reason)  # recorded before anything runs; one caller gets past here
+        approval = self._decide(approval, "approved", user, reason)  # recorded before anything runs; one caller gets past here
         self.audit("approval.approved", {"id": approval.id, "by": user.name, "reason": reason})
         # Validation and handlers can mutate nested values. Save the approved
         # input with the outcome, never the handler's working copy.
