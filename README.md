@@ -34,7 +34,7 @@ All 24 steps of the plan are built and tested on synthetic data with a scripted 
 
 ## Run it locally
 
-Python 3.12, Node 22 and PostgreSQL 16. No model key needed: the fake model is the default.
+Python 3.12, Node 24 LTS and PostgreSQL 16. The fake model runs without a key.
 
 ```bash
 pip install -e "core[dev,rag,agents,api]"
@@ -225,7 +225,7 @@ FastAPI service (`core/src/fieldcopilot/api/`), tested against real PostgreSQL l
 - **Tenancy you can't forget:** every table has a tenant column and a row-level security policy keyed on `app.tenant`, set per transaction. The API connects as a non-superuser role with `FORCE ROW LEVEL SECURITY`, so a query with no `WHERE` clause still sees only its tenant's rows, and inserting a row for the other tenant fails. A test proves both.
 - **Sign-in:** short-lived JWTs with user, tenant and roles; scrypt-hashed demo users (an identity provider in a real deployment); an httpOnly cookie for the web app, with a CSRF header required on writes.
 - **`POST /v1/ask` streams Server-Sent Events:** the route, each agent step as it happens, the answer, done. An `Idempotency-Key` replays the stored run instead of running (and paying) twice. A per-user token bucket rate-limits questions.
-- **Approvals in PostgreSQL:** pending, approved, executed or failed, with the approver and reason. The role, tenant and content-hash checks from Step 7 apply. The approval is saved as approved before the action runs.
+- **Approvals in PostgreSQL:** pending, approved, executed or failed, with the approver and reason. The role, tenant and content-hash checks from Step 7 apply. The approval is saved as approved before the action runs, in one atomic step that only one caller can win.
 - **Audit log:** append-only (a trigger rejects UPDATE and DELETE) and redacted.
 - **Job queue in PostgreSQL** (`FOR UPDATE SKIP LOCKED`), with a worker that sets the tenant on its connections too and retries failures up to three times. The first job type rebuilds a tenant's search index.
 - `/healthz` doesn't touch the database, so a database outage doesn't restart every copy; `/readyz` does.
@@ -279,7 +279,7 @@ Checked on my machine: `helm lint` and `helm template` for the demo, canary and 
 - **Policies are tested too:** `kyverno test` runs them against a good pod and two bad ones, and `kyverno apply` checks the rendered chart for the demo and both customers. Making the chart pass meant running the demo PostgreSQL as its own user with a read-only root filesystem, and giving the web image a numeric user so Kubernetes can verify it isn't root.
 - **Every push** (`.github/workflows/security.yml`, also weekly): pip-audit on the resolved Python dependencies; Trivy on the web lockfile, for committed secrets, and for Dockerfile and Kubernetes misconfigurations. Dependabot keeps pip, npm, Docker base images and GitHub Actions current.
 
-Checked on my machine: a script that walks every pod template the chart renders (demo, canary, both customers) against the same rules found no violations. Trivy, Syft, cosign and the Kyverno CLI aren't installed here, so those steps run only in CI. The GitHub Actions are pinned to version tags, not commit SHAs; pinning to SHAs is on the list before a real customer pilot.
+Checked on my machine: a script that walks every pod template the chart renders (demo, canary, both customers) against the same rules found no violations. Trivy, Syft, cosign and the Kyverno CLI aren't installed here, so those steps run only in CI. The GitHub Actions are pinned to version tags, not commit SHAs (trivy-action is the exception since publishing day); pinning the rest to SHAs is on the list before a real customer pilot.
 
 ### Step 22: the customer's own AWS account, and Claude in Amazon Bedrock
 - **Bedrock mode** (`FIELD_LLM_MODE=bedrock`): the same provider code, with the Bedrock client (`AnthropicBedrockMantle`) and `anthropic.`-prefixed model IDs. There's no default region, so a deployment can't land in the wrong one by accident. Bedrock has no server-side refusal fallback; the reliability layer's model chain covers that already.
@@ -306,6 +306,49 @@ The delivery pack, written the way it would be handed to a sponsor and their sec
 - **[Demo script](docs/delivery/demo-script.md),** every question checked against the running API first. That check caught that the obvious "I don't know" question is the fake model's one known false answer, so the script uses another.
 
 Found while writing the runbook: guardrail flags (possible injection, secrets redacted, cache outcome) reached the user but weren't stored with the run. Runs now keep them, with an idempotent migration and an API test.
+
+### Publishing day: what the first CI runs on GitHub found (18 Nov)
+Until now the workflows had never run. Most jobs passed first time: platform tests, API tests on PostgreSQL with row-level security, Playwright, pgvector, the kind failure lab, chart lint and render, `terraform test`, the Kyverno policy tests and the k6 load test. What broke:
+- **The security scan never started:** `aquasecurity/trivy-action@0.28.0` no longer resolves, because the action's tags are now `v`-prefixed. It's pinned to the commit behind v0.36.0 instead of a tag. Then pip-audit flagged only the audit venv's own bundled pip 25.0.1, so the job upgrades pip first. The project's dependencies had no findings.
+- **The canary drill hit three problems a laptop without Docker couldn't show:**
+  1. `helm --wait` never saw the Argo Rollout as ready ("status: Unknown"). Helm 4 checks readiness with kstatus, which expects a numeric `status.observedGeneration`; Argo Rollouts stores a string. The drill now waits for the Deployments with kubectl and for the Rollout's own `Healthy` phase.
+  2. Upgrading to the broken build failed with "conflict with rollouts-controller: .spec.selector". Argo Rollouts rewrites the api Services' selectors, and Helm 4 defaults new releases to server-side apply. The drill passes `--server-side=false`, so Helm only patches what changed in the chart, as Helm 3 did. **Anyone installing this chart with Helm 4 and `rollouts.enabled` needs the same flag.** Argo CD applies client-side by default, so the ApplicationSet is unaffected.
+  3. API and worker pods restarted 2–3 times on their first start. Replicas raced on `CREATE TABLE IF NOT EXISTS` ("duplicate key value violates unique constraint pg_type_typname_nsp_index"), and the worker connected before the app role existed. `migrate()` now takes a PostgreSQL advisory lock, and the worker waits for the database instead of crashing. A new test starts 6 migrations at once on a fresh database, 4 times over: without the lock 19 of 24 failed, with it none do.
+- **First numbers from CI** (fake model, 1 s per model call, 241 requests each way): answer-model calls **197 with the cache off vs 30 with it on**, median **2.04 s → 1.04 s**, 0 near-misses served from the cache, 0 failed requests. p95 rose (2.4 s → 11.1 s), most likely because the random question mix sent more investigations to the cache-on run (160 vs 100 investigation model calls), and investigations are never cached. On kind, the healthy build's self-check scored 0.83, the same as locally.
+- **Green on every workflow from `0b5b9a5`.** The canary drill on kind did what it was built for: the broken build's golden-set self-check scored **0.48**, the analysis failed and the rollout went `Degraded` while the stable build kept serving at **0.83**; then a good change passed its analysis and was promoted. Still not run: the release workflow (image scan, SBOM, cosign signing, provenance), which only runs when a version tag is pushed.
+
+### After publishing: one approval could run its action more than once (27 Dec)
+A read through the approval code found a race. `approve()` read the approval, checked that it was pending, then saved it as approved. Two people clicking at the same moment both read "pending", so both ran the action. The existing test approved twice **in a row**, which was always refused.
+
+New tests on PostgreSQL make every replica read the approval before any of them may go on. On the old code:
+
+| At the same moment | Old code | Now |
+|---|---|---|
+| 6 people approve | the rollback ran 6 times | runs once; 5 get "already decided" (409 from the API) |
+| one approves, one rejects | both were told it worked | one wins, and the record matches what happened |
+| an expiry check reads just before an approval | the finished approval was overwritten as "expired" | stays "executed" |
+
+The fix is one `UPDATE … WHERE status = 'pending' RETURNING *`. PostgreSQL makes the second caller wait for the row, and by then it no longer matches.
+
+Still open: if the process dies after the approval is saved and before the action finishes, the approval stays "approved" with no outcome. It won't run twice, but a person has to check whether it ran.
+
+### Local text models and the Pillow advisory
+
+The API and worker previously pulled Pillow in twice, directly and through FastEmbed. The shipped retrieval models only need text. The current runtime loads the same BGE and MiniLM exports with ONNX Runtime and Hugging Face Tokenizers. This removes the affected library from a clean serving install without suppressing [CVE-2026-137940](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9). Rebuild existing environments and images to drop obsolete packages. The Python security job checks the resolved install with pip-audit, checks dependencies and verifies that PIL is absent.
+
+The existing `FIELD_EMBEDDER=fastembed` setting still selects BGE. The [model manifest](core/src/fieldcopilot/rag/text_models.py) pins both tokenizers and ONNX files by revision. In a local comparison with FastEmbed 0.10.1, all six document vectors, three query vectors and 18 cross-encoder scores matched exactly, including empty and overlength inputs. This small compatibility check establishes behavior on those examples only.
+
+To populate the cache in an environment with network access, run these commands from the repository root with the development and retrieval extras installed. The second command is an offline check.
+
+```sh
+export FIELD_MODEL_CACHE="$HOME/.cache/field-models"
+python -c "from fieldcopilot.rag.text_models import TextModel, BGE, MINILM; TextModel(BGE); TextModel(MINILM)"
+HF_HUB_OFFLINE=1 FIELD_TEST_TEXT_MODELS=1 python -m pytest core/tests/test_text_models.py
+```
+
+Docker and Helm use a writable, ephemeral `/tmp/field-models` directory. For an air-gapped deployment, prepopulate the cache in the image or on a mounted volume, set `FIELD_MODEL_CACHE` to that location and enable `HF_HUB_OFFLINE=1`. Preserve the Hub directory structure. Existing local FastEmbed caches work when they contain the pinned revisions.
+
+The optional developer script `scripts/make_faxes.py` still needs Pillow to regenerate synthetic fixtures. The PNGs are already in the repo. Keep fixture generation in a separate environment with a reviewed Pillow version. Callers passing custom model names outside the two configured exports still need the optional FastEmbed package and a separate dependency review.
 
 ## Licence
 

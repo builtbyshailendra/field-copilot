@@ -93,6 +93,106 @@ def test_approval_needs_the_right_role_and_runs_once(client):
     assert client.post(f"/v1/approvals/{pending['id']}/approve", json={"hash": pending["hash"]}, headers=ravi).status_code == 409
 
 
+LEAD_ROLE = {"corvane-freight": "oncall-lead"}
+
+
+def approval_replicas(dsn, count, ran, **service_args):
+    """`count` copies of the approval service, each with its own connections, like API replicas.
+    Every copy reads the approval before any copy may go on, so they all see it as pending."""
+    import threading
+
+    from pydantic import BaseModel
+
+    from fieldcopilot.agent import ApprovalService, Tool, ToolRegistry, ToolResult
+    from fieldcopilot.api.db import Database
+    from fieldcopilot.api.stores import PgApprovalStore
+
+    class Rollback(BaseModel):
+        service: str
+        to_revision: int
+
+    everyone_has_read = threading.Barrier(count)
+
+    class ReadTogether(PgApprovalStore):
+        first = True
+
+        def load(self, approval_id):
+            approval = super().load(approval_id)
+            if self.first:
+                self.first = False
+                everyone_has_read.wait(timeout=10)
+            return approval
+
+    tools = ToolRegistry([Tool("do_rollback", "Run a rollback", Rollback,
+                               lambda ctx, a: ran.append(ctx.user) or ToolResult("rolled back"), side_effect="acts")])
+    return [ApprovalService(tools, LEAD_ROLE, store=ReadTogether(Database(dsn), "corvane-freight"), **service_args)
+            for _ in range(count)]
+
+
+def all_at_once(calls):
+    """Run the calls in parallel. Returns what each one returned or the ApprovalError it raised."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from fieldcopilot.agent import ApprovalError
+
+    def attempt(call):
+        try:
+            return call()
+        except ApprovalError as error:
+            return error
+
+    with ThreadPoolExecutor(len(calls)) as pool:
+        return list(pool.map(attempt, calls))
+
+
+def lead(name):
+    from fieldcopilot.agent import User
+
+    return User(name, "corvane-freight", frozenset({"oncall-lead"}))
+
+
+def test_people_approving_at_the_same_moment_run_the_action_once(client, dsns):
+    ran = []
+    replicas = approval_replicas(dsns[1], 6, ran)
+    a = replicas[0].request("corvane-freight", "run-race", "do_rollback", {"service": "x", "to_revision": 1}, "roll back x")
+    results = all_at_once([lambda r=r, i=i: r.approve(a.id, lead(f"lead-{i}"), a.hash) for i, r in enumerate(replicas)])
+    winners = [r for r in results if isinstance(r, tuple)]
+    assert len(ran) == 1 and len(winners) == 1
+    stored = replicas[0].get(a.id, "corvane-freight")
+    assert stored.status == "executed" and stored.decided_by == ran[0]  # the record names the person whose click ran it
+
+
+def test_approve_and_reject_at_the_same_moment_have_one_winner(client, dsns):
+    for _ in range(10):  # either side may win; the record has to match what happened
+        ran = []
+        one, two = approval_replicas(dsns[1], 2, ran)
+        a = one.request("corvane-freight", "run-race", "do_rollback", {"service": "x", "to_revision": 1}, "roll back x")
+        results = all_at_once([lambda: one.approve(a.id, lead("yes"), a.hash), lambda: two.reject(a.id, lead("no"), a.hash, "not now")])
+        assert sum(isinstance(r, Exception) for r in results) == 1
+        assert one.get(a.id, "corvane-freight").status == ("executed" if ran else "rejected")
+
+
+def test_a_slow_expiry_check_cannot_overwrite_a_finished_approval(client, dsns):
+    from datetime import datetime, timedelta, timezone
+
+    ran = []
+    (on_time,) = approval_replicas(dsns[1], 1, ran)
+    (late,) = approval_replicas(dsns[1], 1, ran, now=lambda: datetime.now(timezone.utc) + timedelta(minutes=16))
+    a = on_time.request("corvane-freight", "run-race", "do_rollback", {"service": "x", "to_revision": 1}, "roll back x")
+    read = late.store.load
+
+    def read_just_before_the_approval(approval_id):
+        approval = read(approval_id)
+        if not ran:
+            on_time.approve(a.id, lead("ravi"), a.hash)
+        return approval
+
+    late.store.load = read_just_before_the_approval
+    seen = late.get(a.id, "corvane-freight")
+    assert ran == ["ravi"] and seen.status == "executed"
+    assert on_time.get(a.id, "corvane-freight").status == "executed"
+
+
 def test_tenants_cannot_see_each_others_runs_or_approvals(client):
     nurse = login(client, "j.patel")
     asha = login(client, "asha")
@@ -167,3 +267,38 @@ def test_rate_limit(dsns):
     headers = login(c, "asha")
     assert c.post("/v1/ask", json={"message": "what counts as a SEV1?"}, headers=headers).status_code == 200
     assert c.post("/v1/ask", json={"message": "what counts as a SEV1?"}, headers=headers).status_code == 429
+
+
+def test_replicas_starting_together_migrate_without_errors():
+    """Several copies start at once on a fresh database (the first kind deploy restarted pods
+    2-3 times on this race). With the advisory lock in migrate() they take turns."""
+    import threading
+
+    from fieldcopilot.api.db import migrate
+
+    name = "fieldcopilot_race"
+    base = ADMIN_SERVER.rsplit("/", 1)[0]
+    errors: list[str] = []
+    try:
+        for _ in range(4):
+            with psycopg.connect(ADMIN_SERVER, autocommit=True) as conn:
+                conn.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+                conn.execute(f"CREATE DATABASE {name}")
+            start = threading.Barrier(6)
+
+            def replica():
+                start.wait()
+                try:
+                    migrate(f"{base}/{name}")
+                except psycopg.Error as error:
+                    errors.append(f"{type(error).__name__}: {error}".splitlines()[0])
+
+            threads = [threading.Thread(target=replica) for _ in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+    finally:
+        with psycopg.connect(ADMIN_SERVER, autocommit=True) as conn:
+            conn.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+    assert errors == []
