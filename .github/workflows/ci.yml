@@ -106,6 +106,27 @@ jobs:
           name: playwright-report
           path: web/playwright-report/
 
+  api-image:
+    name: API image and native model dependencies
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker build -f deploy/docker/api.Dockerfile -t field-copilot-api:pr .
+      - name: Verify the actual serving environment
+        run: |
+          docker run --rm field-copilot-api:pr python -m pip check
+          docker run -i --rm field-copilot-api:pr python - <<'PY'
+          from importlib.util import find_spec
+          import os
+          import onnxruntime, tokenizers, psycopg, sklearn
+          from fieldcopilot.api.app import create_app
+          from fieldcopilot.rag.text_models import TextModel
+          assert os.getuid() != 0 and find_spec("PIL") is None
+          assert "CPUExecutionProvider" in onnxruntime.get_available_providers()
+          PY
+
   web-image:
     name: standalone web image
     if: github.event_name == 'pull_request' # deploy.yml already builds and runs it on main
