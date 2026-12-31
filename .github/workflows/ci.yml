@@ -85,7 +85,7 @@ jobs:
           cache-dependency-path: core/pyproject.toml
       - uses: actions/setup-node@v7
         with:
-          node-version: "22"
+          node-version: "24"
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: pip install -e "core[rag,agents,api]"
@@ -105,6 +105,43 @@ jobs:
         with:
           name: playwright-report
           path: web/playwright-report/
+
+  api-image:
+    name: API image and native model dependencies
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker build -f deploy/docker/api.Dockerfile -t field-copilot-api:pr .
+      - name: Verify the actual serving environment
+        run: |
+          docker run --rm field-copilot-api:pr python -m pip check
+          docker run -i --rm field-copilot-api:pr python - <<'PY'
+          from importlib.util import find_spec
+          import os
+          import onnxruntime, tokenizers, psycopg, sklearn
+          from fieldcopilot.api.app import create_app
+          from fieldcopilot.rag.text_models import TextModel
+          assert os.getuid() != 0 and find_spec("PIL") is None
+          assert "CPUExecutionProvider" in onnxruntime.get_available_providers()
+          PY
+
+  web-image:
+    name: standalone web image
+    if: github.event_name == 'pull_request' # deploy.yml already builds and runs it on main
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker build -f deploy/docker/web.Dockerfile -t field-copilot-web:pr .
+      - name: Check the runtime and login page
+        run: |
+          docker run -d --name web -p 127.0.0.1:3100:3100 field-copilot-web:pr
+          trap 'docker rm -f web' EXIT
+          docker exec web node -e 'if (process.versions.node.split(".")[0] !== "24" || process.getuid() === 0) process.exit(1)'
+          curl -fsS --retry 8 --retry-all-errors --retry-delay 1 --max-time 5 http://127.0.0.1:3100/login -o login.html
+          grep -q 'name="password"' login.html
 
   pgvector:
     name: vector store on PostgreSQL + pgvector

@@ -11,10 +11,11 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-from pathlib import Path
 from typing import Protocol
 
 import numpy as np
+
+from fieldcopilot.rag.text_models import BGE, TextModel, model_cache
 
 TOKEN = re.compile(r"[a-z0-9]+(?:[-.][a-z0-9]+)*")
 
@@ -58,13 +59,17 @@ class HashingEmbedder:
 
 
 class FastEmbedEmbedder:
-    def __init__(self, model: str = "BAAI/bge-small-en-v1.5", cache_dir: str | None = None):
-        from fastembed import TextEmbedding
-
-        cache = cache_dir or os.environ.get("FIELD_MODEL_CACHE", str(Path("D:/cache/fastembed")))
-        self._model = TextEmbedding(model_name=model, cache_dir=cache)
+    def __init__(self, model: str = BGE, cache_dir: str | None = None):
         self.name = model
-        self.dim = len(next(iter(self._model.embed(["dimension probe"]))))
+        if model == BGE:
+            self._model = TextModel(model, cache_dir)
+            self.dim = 384
+        else:
+            # Optional third-party registry for callers that supply their own model.
+            from fastembed import TextEmbedding
+
+            self._model = TextEmbedding(model_name=model, cache_dir=model_cache(cache_dir))
+            self.dim = len(next(iter(self._model.embed(["dimension probe"]))))
 
     def embed_documents(self, texts: list[str]) -> np.ndarray:
         if not texts:

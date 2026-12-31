@@ -1,29 +1,29 @@
 """Rerankers: read the query and each candidate together, which embeddings can't.
 
-- CrossEncoderReranker: a local cross-encoder (ms-marco MiniLM) through fastembed. CPU,
+- CrossEncoderReranker: a local cross-encoder (ms-marco MiniLM) through ONNX Runtime. CPU,
   no data leaves the machine.
 - LLMReranker: asks the fast model to order candidates. Costs tokens; useful when no
   local model is allowed or for hard, domain-specific queries.
 """
 from __future__ import annotations
 
-import os
-from pathlib import Path
-
 from pydantic import BaseModel, ConfigDict
 
 from fieldcopilot.llm import LLM, LLMError, LLMRequest, Scripted
 from fieldcopilot.rag.retriever import Hit
+from fieldcopilot.rag.text_models import MINILM, TextModel, model_cache
 
 
 class CrossEncoderReranker:
     name = "cross-encoder"
 
-    def __init__(self, model: str = "Xenova/ms-marco-MiniLM-L-6-v2", cache_dir: str | None = None):
-        from fastembed.rerank.cross_encoder import TextCrossEncoder
+    def __init__(self, model: str = MINILM, cache_dir: str | None = None):
+        if model == MINILM:
+            self._model = TextModel(model, cache_dir)
+        else:
+            from fastembed.rerank.cross_encoder import TextCrossEncoder
 
-        cache = cache_dir or os.environ.get("FIELD_MODEL_CACHE", str(Path("D:/cache/fastembed")))
-        self._model = TextCrossEncoder(model_name=model, cache_dir=cache)
+            self._model = TextCrossEncoder(model_name=model, cache_dir=model_cache(cache_dir))
 
     def rerank(self, query: str, hits: list[Hit]) -> list[Hit]:
         if not hits:
