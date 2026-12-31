@@ -110,6 +110,71 @@ def test_only_an_approver_of_the_same_tenant_can_approve_the_exact_request():
         approvals.approve(approval.id, lead, approval.hash)
 
 
+def test_the_proposal_and_its_audit_event_keep_the_original_arguments():
+    events = []
+    approvals = ApprovalService(registry(), {"corvane-freight": "oncall-lead"},
+                                audit=lambda event, data: events.append((event, data)))
+    args = {"service": "shipment-api", "to_revision": 213}
+    proposed = approvals.request("corvane-freight", "run-1", "do_rollback", args, "roll back to 213")
+    args["to_revision"] = 214  # The caller reuses its input for the next proposal.
+    assert proposed.args["to_revision"] == 213
+    proposed.args["to_revision"] = 215
+    assert events[0][1]["args"]["to_revision"] == 213
+
+    lead = User("ravi", proposed.tenant, frozenset({"oncall-lead"}))
+    done, _ = approvals.approve(proposed.id, lead, proposed.hash)
+    assert executed == [{"service": "shipment-api", "to_revision": 213}]
+    done.status = "pending"
+    assert approvals.get(proposed.id, proposed.tenant).status == "executed"
+
+
+def test_readers_get_independent_snapshots_of_nested_approval_data():
+    class Targets(BaseModel):
+        services: list[str]
+
+    rolled_back = []
+    tools = ToolRegistry([Tool("roll_back", "Roll back services", Targets,
+                               lambda ctx, args: rolled_back.extend(args.services), side_effect="acts")])
+    approvals = ApprovalService(tools, {"fleet": "lead"})
+    original = approvals.request("fleet", "run-1", "roll_back", {"services": ["api"]}, "roll back api")
+    approvals.pending("fleet")[0].args["services"].append("worker")
+    approvals.get(original.id, "fleet").args["services"].clear()
+
+    approvals.approve(original.id, User("ravi", "fleet", frozenset({"lead"})), original.hash)
+    assert rolled_back == ["api"]
+
+
+def test_tool_cannot_rewrite_the_approved_arguments_when_saving_its_outcome():
+    class Batch(BaseModel):
+        items: dict[str, object]
+
+    def consume(ctx, args):
+        # A handler works through a mutable job list while executing it.
+        return args.items["jobs"].pop()
+
+    tools = ToolRegistry([Tool("drain", "Run a queued job", Batch, consume, side_effect="acts")])
+    approvals = ApprovalService(tools, {"fleet": "lead"})
+    body = {"items": {"jobs": ["restart-api"]}}
+    proposal = approvals.request("fleet", "run-1", "drain", body, "restart api")
+    reviewer = User("ravi", "fleet", frozenset({"lead"}))
+    done, result = approvals.approve(proposal.id, reviewer, proposal.hash)
+    assert done.status == "executed" and not result.is_error
+    saved = approvals.get(proposal.id, "fleet")
+    assert saved.args == body
+    assert content_hash(saved.tool, saved.args) == proposal.hash
+
+
+def test_a_returned_rejection_cannot_reopen_the_stored_request():
+    approvals = ApprovalService(registry(), {"fleet": "lead"})
+    original = approvals.request("fleet", "run-1", "do_rollback", {"service": "api", "to_revision": 2}, "rollback")
+    reviewer = User("ravi", "fleet", frozenset({"lead"}))
+    rejected = approvals.reject(original.id, reviewer, original.hash, "wrong target")
+    rejected.status = "pending"
+    with pytest.raises(ApprovalError, match="rejected"):
+        approvals.approve(original.id, reviewer, original.hash)
+    assert executed == []
+
+
 def test_approvals_expire():
     clock = [datetime(2026, 11, 17, 12, 0, tzinfo=timezone.utc)]
     reg = registry()
@@ -119,6 +184,42 @@ def test_approvals_expire():
     assert service.get(approval.id, "corvane-freight").status == "expired"
     with pytest.raises(ApprovalError, match="expired"):
         service.approve(approval.id, User("ravi", "corvane-freight", frozenset({"oncall-lead"})), approval.hash)
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+def test_expiry_between_read_and_decision_blocks_both_actions(decision):
+    start = datetime(2026, 11, 17, 12, tzinfo=timezone.utc)
+    deadline = start + timedelta(minutes=15)
+    ticks = iter([start, deadline - timedelta(microseconds=1), deadline])
+    events = []
+    service = ApprovalService(registry(), {"fleet": "lead"}, now=lambda: next(ticks, deadline),
+                              audit=lambda event, data: events.append(event))
+    proposal = service.request("fleet", "run-1", "do_rollback", {"service": "api", "to_revision": 2}, "rollback")
+    reviewer = User("ravi", "fleet", frozenset({"lead"}))
+    with pytest.raises(ApprovalError, match="expired"):
+        getattr(service, decision)(proposal.id, reviewer, proposal.hash, "reviewed")
+    saved = service.get(proposal.id, "fleet")
+    assert saved.status == "expired" and saved.decided_by is None
+    assert events == ["approval.requested", "approval.expired"]
+    assert executed == []
+
+
+def test_failure_after_claim_does_not_allow_a_second_execution_attempt():
+    def fail_after_claim(event, data):
+        if event == "approval.approved":
+            raise RuntimeError("audit unavailable")
+
+    service = ApprovalService(registry(), {"fleet": "lead"}, audit=fail_after_claim)
+    proposal = service.request("fleet", "run-1", "do_rollback", {"service": "api", "to_revision": 2}, "rollback")
+    reviewer = User("ravi", "fleet", frozenset({"lead"}))
+    with pytest.raises(RuntimeError, match="audit unavailable"):
+        service.approve(proposal.id, reviewer, proposal.hash)
+    saved = service.get(proposal.id, "fleet")
+    assert saved.status == "approved" and saved.outcome is None
+    assert saved.decided_by == reviewer.name
+    with pytest.raises(ApprovalError, match="is approved"):
+        service.approve(proposal.id, reviewer, proposal.hash)
+    assert executed == []
 
 
 def test_step_limit_stops_a_looping_agent():

@@ -73,6 +73,7 @@ Answers to the questions a customer's security and privacy team asks before a pi
 |---|---|
 | Testing | Unit and integration tests against real PostgreSQL, browser tests (Playwright), evaluation gates, red-team suite, Terraform tests, Kyverno policy tests, all in CI. |
 | Dependencies | pip-audit and Trivy on every push and weekly; Dependabot for Python, npm, Docker and GitHub Actions. Actions are pinned to version tags; pinning to commit SHAs is planned before a customer pilot. |
+| Pillow advisory (31 Dec 2026) | The standard API and worker now run the same two text models directly through ONNX Runtime. A fresh install excludes Pillow and passed pip-audit. Rebuild older images before deploying. The optional offline fax generator and custom FastEmbed models require separate dependency review. [Details and checks](../../README.md#local-text-models-and-the-pillow-advisory). |
 | Images | Scanned before push (fixable HIGH/CRITICAL blocks the release), SPDX SBOM, keyless cosign signature and signed SBOM attestation, build provenance. The cluster admits only images signed by the release workflow, pinned to digest. |
 | Runtime hardening | Non-root, read-only root filesystem, no privilege escalation, all capabilities dropped, seccomp, enforced by Kyverno. |
 
