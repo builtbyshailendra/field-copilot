@@ -11,7 +11,8 @@ api:
   replicas: 2
   env:
     FIELD_LLM_MODE: fake          # anthropic | bedrock | recorded | fake
-    FIELD_EMBEDDER: hashing       # fastembed in production
+    FIELD_EMBEDDER: hashing       # fastembed selects local BGE inference
+    FIELD_MODEL_CACHE: /tmp/field-models  # writable even with a read-only root filesystem
     FIELD_ANSWER_CACHE: shadow    # shadow | on | off (deploy/load/README.md)
     APP_ENV: dev
   fault: ""                       # FIELD_FAULT, only for the canary drill
