@@ -150,7 +150,8 @@ class ApprovalService:
             raise ApprovalError(f"{user.name} lacks the {self.approver_roles.get(approval.tenant)} role")
         if approval.status != "pending":
             raise ApprovalError(f"{approval.id} is {approval.status}")
-        if seen_hash != approval.hash:
+        # Recompute from the stored arguments: a row edited after review keeps its old hash.
+        if seen_hash != approval.hash or content_hash(approval.tool, approval.args) != approval.hash:
             raise ApprovalError("the request changed after it was shown; review it again")
 
     def _decide(self, approval: Approval, status: Status, user: User, reason: str) -> Approval:

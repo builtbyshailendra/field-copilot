@@ -262,3 +262,30 @@ def test_session_memory_carries_conclusions_forward():
     agent.run("what should we tell support?", session="inc-7")
     second_prompt = fake.calls[1][0].messages[0]["content"]
     assert "release 214" in second_prompt and second_prompt.endswith("what should we tell support?")
+
+
+def test_a_stored_request_edited_after_review_never_runs():
+    # A row edited after it was shown (a manual UPDATE, a bad migration, a
+    # second writer) keeps its old hash. The reviewer's hash still matches the
+    # stored hash, so only recomputing it from the stored arguments catches it.
+    approvals = ApprovalService(registry(), {"fleet": "lead"})
+    shown = approvals.request("fleet", "run-1", "do_rollback", {"service": "api", "to_revision": 2}, "rollback")
+    row = approvals.store._items[shown.id]
+    row.args["to_revision"] = 1
+    reviewer = User("ravi", "fleet", frozenset({"lead"}))
+    with pytest.raises(ApprovalError, match="changed"):
+        approvals.approve(shown.id, reviewer, shown.hash)
+    assert executed == []
+    assert approvals.get(shown.id, "fleet").status == "pending"
+
+
+def test_each_revision_runs_only_what_its_own_reviewer_saw():
+    approvals = ApprovalService(registry(), {"fleet": "lead"})
+    first = approvals.request("fleet", "run-1", "do_rollback", {"service": "api", "to_revision": 2}, "rollback")
+    second = approvals.request("fleet", "run-1", "do_rollback", {"service": "api", "to_revision": 3}, "rollback")
+    reviewer = User("ravi", "fleet", frozenset({"lead"}))
+    with pytest.raises(ApprovalError, match="changed"):
+        approvals.approve(first.id, reviewer, second.hash)
+    approvals.approve(second.id, reviewer, second.hash)
+    approvals.approve(first.id, reviewer, first.hash)
+    assert executed == [{"service": "api", "to_revision": 3}, {"service": "api", "to_revision": 2}]
