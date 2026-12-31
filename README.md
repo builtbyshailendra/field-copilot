@@ -332,13 +332,23 @@ The fix is one `UPDATE … WHERE status = 'pending' RETURNING *`. PostgreSQL mak
 
 Still open: if the process dies after the approval is saved and before the action finishes, the approval stays "approved" with no outcome. It won't run twice, but a person has to check whether it ran.
 
-### Open: an advisory in Pillow that has no fix yet (31 Dec)
-The Python audit has been red since 27 Dec, and it stays red until there is a fix. Pillow 13.0.0, the newest release, has [CVE-2026-137940](https://osv.dev/vulnerability/GHSA-rr9w-vmjp-9cg9): dividing by -1 in its `ImageMath` module can crash the process on a crafted image. Older releases have other advisories, so going back doesn't help.
+### Local text models and the Pillow advisory
 
-- **Why it's installed:** `fastembed`, the local embedding model, requires Pillow. The only file here that imports it is `scripts/make_faxes.py`, which draws the sample faxes.
-- **What can reach it:** I found nothing that can. No package in the image uses `ImageMath` besides Pillow itself. The API starts without loading Pillow. With `fastembed` it loads, but not that module, and the app never opens an image from a user with it.
-- **What fixes it:** the next Pillow release with the fix. `fastembed` allows every version below 14 and this project sets no upper limit, so a fresh build picks it up.
-- **What was wrong here:** Trivy ran in the same job, after pip-audit, so one open finding kept it from running at all. Each scanner has its own job now.
+The API and worker previously pulled Pillow in twice, directly and through FastEmbed. The shipped retrieval models only need text. The current runtime loads the same BGE and MiniLM exports with ONNX Runtime and Hugging Face Tokenizers. This removes the affected library from a clean serving install without suppressing [CVE-2026-137940](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9). Rebuild existing environments and images to drop obsolete packages. The Python security job checks the resolved install with pip-audit, checks dependencies and verifies that PIL is absent.
+
+The existing `FIELD_EMBEDDER=fastembed` setting still selects BGE. The [model manifest](core/src/fieldcopilot/rag/text_models.py) pins both tokenizers and ONNX files by revision. In a local comparison with FastEmbed 0.10.1, all six document vectors, three query vectors and 18 cross-encoder scores matched exactly, including empty and overlength inputs. This small compatibility check establishes behavior on those examples only.
+
+To populate the cache in an environment with network access, run these commands from the repository root with the development and retrieval extras installed. The second command is an offline check.
+
+```sh
+export FIELD_MODEL_CACHE="$HOME/.cache/field-models"
+python -c "from fieldcopilot.rag.text_models import TextModel, BGE, MINILM; TextModel(BGE); TextModel(MINILM)"
+HF_HUB_OFFLINE=1 FIELD_TEST_TEXT_MODELS=1 python -m pytest core/tests/test_text_models.py
+```
+
+Docker and Helm use a writable, ephemeral `/tmp/field-models` directory. For an air-gapped deployment, prepopulate the cache in the image or on a mounted volume, set `FIELD_MODEL_CACHE` to that location and enable `HF_HUB_OFFLINE=1`. Preserve the Hub directory structure. Existing local FastEmbed caches work when they contain the pinned revisions.
+
+The optional developer script `scripts/make_faxes.py` still needs Pillow to regenerate synthetic fixtures. The PNGs are already in the repo. Keep fixture generation in a separate environment with a reviewed Pillow version. Callers passing custom model names outside the two configured exports still need the optional FastEmbed package and a separate dependency review.
 
 ## Licence
 

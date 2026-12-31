@@ -25,6 +25,10 @@ jobs:
           /tmp/audit/bin/python -m pip install -q --upgrade pip   # the venv's bundled pip is itself flagged
           /tmp/audit/bin/pip install -q -e "core[rag,agents,api]" pip-audit
           /tmp/audit/bin/pip-audit --skip-editable --progress-spinner off
+      - name: Verify the serving environment stays text-only
+        run: |
+          /tmp/audit/bin/python -m pip check
+          /tmp/audit/bin/python -c "from importlib.util import find_spec; assert find_spec('PIL') is None, 'Pillow returned to the runtime dependencies'"
 
   trivy:
     name: web dependencies, secrets and misconfigurations (Trivy)
