@@ -193,6 +193,23 @@ def test_a_slow_expiry_check_cannot_overwrite_a_finished_approval(client, dsns):
     assert on_time.get(a.id, "corvane-freight").status == "executed"
 
 
+def test_a_request_edited_between_the_check_and_the_decision_never_runs(client, dsns):
+    ran = []
+    (service,) = approval_replicas(dsns[1], 1, ran)
+    a = service.request("corvane-freight", "run-race", "do_rollback", {"service": "x", "to_revision": 2}, "roll back x")
+    decide = service.store.decide
+
+    def edited_first(*args, **kwargs):
+        with psycopg.connect(dsns[0]) as conn:
+            conn.execute("UPDATE approvals SET args = %s WHERE id = %s", (json.dumps({"service": "x", "to_revision": 1}), a.id))
+        return decide(*args, **kwargs)
+
+    service.store.decide = edited_first
+    (result,) = all_at_once([lambda: service.approve(a.id, lead("ravi"), a.hash)])
+    assert isinstance(result, Exception) and ran == []
+    assert service.get(a.id, "corvane-freight").status == "pending"  # nobody approved what the row says now
+
+
 def test_tenants_cannot_see_each_others_runs_or_approvals(client):
     nurse = login(client, "j.patel")
     asha = login(client, "asha")

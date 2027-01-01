@@ -45,16 +45,16 @@ class PgApprovalStore:
         return self._row(row) if row else None
 
     def decide(self, approval_id: str, status: Status, by: str | None = None, at: datetime | None = None,
-               reason: str | None = None) -> Approval | None:
-        """Move a pending approval to `status`. None if it was already decided.
+               reason: str | None = None, args: dict | None = None) -> Approval | None:
+        """Move a pending approval to `status`. None if it was already decided, or no longer asks for `args`.
 
-        One UPDATE does the check and the change. A second caller waits for the row, then finds
+        One UPDATE does the checks and the change. A second caller waits for the row, then finds
         it no longer pending and matches nothing, so this holds across threads and replicas."""
         with self.db.tenant(self.tenant) as conn:
             row = conn.execute(
                 """UPDATE approvals SET status = %s, decided_by = %s, decided_at = %s, reason = %s
-                   WHERE id = %s AND status = 'pending' RETURNING *""",
-                (status, by, at, reason, approval_id)).fetchone()
+                   WHERE id = %s AND status = 'pending' AND args = coalesce(%s::jsonb, args) RETURNING *""",
+                (status, by, at, reason, approval_id, None if args is None else Jsonb(args))).fetchone()
         return self._row(row) if row else None
 
     def list(self, tenant: str) -> list[Approval]:

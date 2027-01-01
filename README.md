@@ -328,7 +328,7 @@ New tests on PostgreSQL make every replica read the approval before any of them 
 | one approves, one rejects | both were told it worked | one wins, and the record matches what happened |
 | an expiry check reads just before an approval | the finished approval was overwritten as "expired" | stays "executed" |
 
-The fix is one `UPDATE … WHERE status = 'pending' RETURNING *`. PostgreSQL makes the second caller wait for the row, and by then it no longer matches.
+The fix is one `UPDATE … WHERE status = 'pending' RETURNING *`. PostgreSQL makes the second caller wait for the row, and by then it no longer matches. It only matches the arguments that the reviewer saw, too, so a stored request that somebody edits after the review isn't run.
 
 Still open: if the process dies after the approval is saved and before the action finishes, the approval stays "approved" with no outcome. It won't run twice, but a person has to check whether it ran.
 
