@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, ValidationError
@@ -50,6 +51,12 @@ class Tool:
     # For "proposes" tools: the "acts" tool that runs after approval, and a one-line summary.
     executes: str | None = None
     summarize: Callable[[BaseModel], str] | None = None
+    # For "acts" tools that call another service. The handler gets ctx.extras["operation_id"] to send
+    # as the idempotency key; receipt_lookup(operation_id) returns the provider's receipt, None if it
+    # has none visible, or raises if it can't tell; idempotency_window is how long the provider
+    # deduplicates a repeated key. Without both, an interrupted call is held for a person.
+    receipt_lookup: Callable[[str], dict[str, Any] | None] | None = None
+    idempotency_window: timedelta | None = None
 
     def spec(self) -> ToolSpec:
         return ToolSpec(self.name, self.description, json_schema_for(self.input_model))

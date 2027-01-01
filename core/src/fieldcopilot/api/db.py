@@ -45,6 +45,13 @@ CREATE TABLE IF NOT EXISTS jobs (
   locked_by text, locked_at timestamptz, result jsonb, created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS jobs_ready ON jobs (tenant, status, run_after);
+-- Receipt reconciliation: the operation ID sent as the idempotency key, stored before the call runs.
+ALTER TABLE approvals ADD COLUMN IF NOT EXISTS operation_id text;
+ALTER TABLE approvals ADD COLUMN IF NOT EXISTS attempted_at timestamptz;
+ALTER TABLE approvals ADD COLUMN IF NOT EXISTS attempts int NOT NULL DEFAULT 0;
+ALTER TABLE approvals ADD COLUMN IF NOT EXISTS receipt text;
+ALTER TABLE approvals ADD COLUMN IF NOT EXISTS conflicts jsonb NOT NULL DEFAULT '[]';
+CREATE UNIQUE INDEX IF NOT EXISTS approvals_operation ON approvals (operation_id) WHERE operation_id IS NOT NULL;
 -- Guardrail flags (possible injection, secrets redacted, cache outcome) kept with each run for audit.
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS flags jsonb NOT NULL DEFAULT '[]';
 

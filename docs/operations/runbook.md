@@ -78,6 +78,17 @@ A proposed action (a rollback, a letter) is waiting for someone with the approve
 
 - Tell the approver group. If the proposal is stale (the incident is over), reject it with a reason so the audit trail is complete.
 
+## An action may or may not have run
+
+**Signal:** an approval stuck in `executing`, or any approval in `held` (`ApprovalService.unresolved(tenant)`; audit events `approval.held` and `approval.callback_conflict`).
+
+A worker stopped after a person approved an action and before its outcome was stored (ADR 0007).
+
+- For `executing`: run `reconcile(approval_id, tenant)`. It asks the provider for a receipt first and only calls again with the same operation ID while the provider still deduplicates it.
+- For `held`: don't run the action again from the copilot. Look up the operation ID in the provider's own console or API. The `reason` says why it was held: the lookup failed, the key expired, or the tool has no lookup.
+- If the provider shows the effect, record it as done with its receipt. If it shows nothing after its stated visibility delay, the approver can approve a fresh request. Write down which, with the receipt or the time you checked.
+- A `conflicts` entry means a callback disagreed with the stored outcome. Trust the provider's console over either, and note what you found.
+
 ## Canary quality low
 
 **Alert:** `CopilotCanaryQualityLow` (page: a running build scores below 0.75 on its golden-set self-check).

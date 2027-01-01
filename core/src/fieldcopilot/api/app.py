@@ -276,7 +276,8 @@ def create_app(settings: Settings | None = None, llm_factory=None, copilot_facto
     def _approval_view(a) -> dict:
         return {"id": a.id, "tool": a.tool, "summary": a.summary, "args": a.args, "hash": a.hash, "status": a.status,
                 "created_at": a.created_at.isoformat(), "expires_at": a.expires_at.isoformat(), "decided_by": a.decided_by,
-                "reason": a.reason, "outcome": a.outcome, "run_id": a.run_id}
+                "reason": a.reason, "outcome": a.outcome, "run_id": a.run_id, "operation_id": a.operation_id,
+                "receipt": a.receipt, "conflicts": a.conflicts}
 
     @app.get("/v1/approvals")
     def list_approvals(user: User = Depends(current_user)) -> list[dict]:
