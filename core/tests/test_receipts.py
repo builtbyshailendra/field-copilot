@@ -36,18 +36,18 @@ class Clock:
         self.t += timedelta(**kw)
 
 
-class CrashOnSave(MemoryApprovalStore):
+class CrashBeforeOutcome(MemoryApprovalStore):
     """The worker dies after the provider returned, before the outcome is stored."""
 
     def __init__(self):
         super().__init__()
         self.armed = False
 
-    def save(self, approval):
-        if self.armed and approval.status in ("executed", "failed"):
+    def advance(self, approval_id, when_status, when_attempts, **changes):
+        if self.armed and changes.get("status") in ("executed", "failed"):
             self.armed = False
             raise WorkerCrash("after_return")
-        super().save(approval)
+        return super().advance(approval_id, when_status, when_attempts, **changes)
 
 
 def setup(crash_at=None, visibility_delay=0, key_ttl=timedelta(hours=24), store=None):
@@ -55,7 +55,7 @@ def setup(crash_at=None, visibility_delay=0, key_ttl=timedelta(hours=24), store=
     provider = FakeProvider(clock, visibility_delay=timedelta(seconds=visibility_delay), key_ttl=key_ttl)
     provider.crash_at = crash_at
     tool = Tool("issue_refund", "Refund an order", Refund, provider.handler("refund"), side_effect="acts",
-                receipt_lookup=provider.lookup)
+                receipt_lookup=provider.lookup, idempotency_window=key_ttl)
     service = ApprovalService(ToolRegistry([tool]), {"fleet": "lead"}, now=clock, store=store or MemoryApprovalStore())
     proposal = service.request("fleet", "run-1", "issue_refund", {"order": "A-17", "amount": 40}, "refund A-17")
     return clock, provider, service, proposal
@@ -63,7 +63,7 @@ def setup(crash_at=None, visibility_delay=0, key_ttl=timedelta(hours=24), store=
 
 @pytest.mark.parametrize("crash", ["before_call", "after_commit", "after_return"])
 def test_recovery_after_a_crash_leaves_exactly_one_effect(crash):
-    store = CrashOnSave() if crash == "after_return" else None
+    store = CrashBeforeOutcome() if crash == "after_return" else None
     clock, provider, service, proposal = setup(crash_at=None if crash == "after_return" else crash, store=store)
     if store:
         store.armed = True

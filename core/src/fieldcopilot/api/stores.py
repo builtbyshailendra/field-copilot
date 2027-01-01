@@ -6,6 +6,7 @@ import socket
 from datetime import datetime, timezone
 from typing import Any
 
+from psycopg import sql
 from psycopg.types.json import Jsonb
 
 from fieldcopilot.agent.approvals import Approval, Status
@@ -25,19 +26,24 @@ class PgApprovalStore:
         with self.db.tenant(self.tenant) as conn:
             conn.execute(
                 """INSERT INTO approvals (id, tenant, run_id, tool, args, summary, hash, status, created_at, expires_at,
-                                          decided_by, decided_at, reason, outcome)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                                          decided_by, decided_at, reason, outcome, operation_id, attempted_at,
+                                          attempts, receipt, conflicts)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                    ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, decided_by = EXCLUDED.decided_by,
-                     decided_at = EXCLUDED.decided_at, reason = EXCLUDED.reason, outcome = EXCLUDED.outcome""",
+                     decided_at = EXCLUDED.decided_at, reason = EXCLUDED.reason, outcome = EXCLUDED.outcome,
+                     operation_id = EXCLUDED.operation_id, attempted_at = EXCLUDED.attempted_at,
+                     attempts = EXCLUDED.attempts, receipt = EXCLUDED.receipt, conflicts = EXCLUDED.conflicts""",
                 (a.id, a.tenant, a.run_id, a.tool, Jsonb(a.args), a.summary, a.hash, a.status, a.created_at, a.expires_at,
-                 a.decided_by, a.decided_at, a.reason, a.outcome))
+                 a.decided_by, a.decided_at, a.reason, a.outcome, a.operation_id, a.attempted_at, a.attempts,
+                 a.receipt, Jsonb(a.conflicts)))
 
     @staticmethod
     def _row(r: dict) -> Approval:
         return Approval(id=r["id"], tenant=r["tenant"], run_id=r["run_id"], tool=r["tool"], args=r["args"],
                         summary=r["summary"], hash=r["hash"], created_at=r["created_at"], expires_at=r["expires_at"],
                         status=r["status"], decided_by=r["decided_by"], decided_at=r["decided_at"], reason=r["reason"],
-                        outcome=r["outcome"])
+                        outcome=r["outcome"], operation_id=r["operation_id"], attempted_at=r["attempted_at"],
+                        attempts=r["attempts"], receipt=r["receipt"], conflicts=r["conflicts"])
 
     def load(self, approval_id: str) -> Approval | None:
         with self.db.tenant(self.tenant) as conn:
@@ -55,6 +61,28 @@ class PgApprovalStore:
                 """UPDATE approvals SET status = %s, decided_by = %s, decided_at = %s, reason = %s
                    WHERE id = %s AND status = 'pending' AND args = coalesce(%s::jsonb, args) RETURNING *""",
                 (status, by, at, reason, approval_id, None if args is None else Jsonb(args))).fetchone()
+        return self._row(row) if row else None
+
+    ADVANCE_COLUMNS = {"status", "reason", "outcome", "operation_id", "attempted_at", "attempts", "receipt", "conflicts"}
+
+    def advance(self, approval_id: str, when_status: Status, when_attempts: int, **changes: Any) -> Approval | None:
+        """Apply `changes` only if the row is still in `when_status` after `when_attempts`, in one UPDATE.
+
+        Two workers reconciling the same approval both read attempts = n; the first UPDATE moves it
+        to n + 1 and the second matches no row, so only one of them calls the provider."""
+        unknown = set(changes) - self.ADVANCE_COLUMNS
+        if unknown or not changes:
+            raise ValueError(f"cannot advance {sorted(unknown) or 'nothing'}")
+        values = [Jsonb(v) if k == "conflicts" else v for k, v in changes.items()]
+        query = sql.SQL("UPDATE approvals SET {} WHERE id = %s AND status = %s AND attempts = %s RETURNING *").format(
+            sql.SQL(", ").join(sql.SQL("{} = %s").format(sql.Identifier(k)) for k in changes))
+        with self.db.tenant(self.tenant) as conn:
+            row = conn.execute(query, (*values, approval_id, when_status, when_attempts)).fetchone()
+        return self._row(row) if row else None
+
+    def by_operation(self, operation_id: str) -> Approval | None:
+        with self.db.tenant(self.tenant) as conn:
+            row = conn.execute("SELECT * FROM approvals WHERE operation_id = %s", (operation_id,)).fetchone()
         return self._row(row) if row else None
 
     def list(self, tenant: str) -> list[Approval]:
